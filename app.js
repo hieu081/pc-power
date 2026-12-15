@@ -5,9 +5,15 @@ let token = '', refreshToken = '', expires = 0, refreshJob = null, generation = 
 let status = null, command = null, busy = false, syncing = false, lastSync = 0, revision = 0;
 function msg(s) { $('message').textContent = s; }
 async function jsonFetch(url, options={}) {
-  const r = await fetch(url, {...options, cache:'no-store', signal:AbortSignal.timeout(10000)});
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  return r.json();
+  const ac = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = ac ? setTimeout(() => ac.abort(), 10000) : 0;
+  try {
+    const r = await fetch(url, {...options, cache:'no-store', ...(ac ? {signal: ac.signal} : {})});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json();
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 function configured() { return cfg && cfg.apiKey && !cfg.apiKey.startsWith('YOUR_') && /^https:\/\/[a-z0-9.-]+$/.test(cfg.databaseURL) && !cfg.databaseURL.includes('YOUR_'); }
 async function auth(email,password) {
