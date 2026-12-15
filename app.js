@@ -3,7 +3,7 @@ const $ = id => document.getElementById(id);
 const cfg = window.PC_CONFIG;
 const STORE_KEY = 'pc_power_session_v1';
 const HISTORY_KEY = 'pc_power_history_v1';
-const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 const CONFIRM_MS = 4000;
 const MAX_HISTORY = 8;
 
@@ -165,7 +165,7 @@ async function auth(email,password) {
 async function validToken() {
   if (!token && !refreshToken) throw Error('login');
   if (rememberMe && sessionUntil && Date.now() >= sessionUntil) {
-    clearSession('Phiên đăng nhập đã hết hạn (30 ngày). Vui lòng đăng nhập lại.');
+    clearSession('Phiên đăng nhập đã hết hạn (90 ngày không sử dụng). Vui lòng đăng nhập lại.');
     throw Error('expired');
   }
   if(token && Date.now()<expires-60000) return token;
@@ -176,7 +176,7 @@ async function validToken() {
         const j=await jsonFetch('https://securetoken.googleapis.com/v1/token?key='+encodeURIComponent(cfg.apiKey),{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({grant_type:'refresh_token',refresh_token:refreshToken})});
         if(g!==generation) throw Error('session');
         token=j.id_token; refreshToken=j.refresh_token; expires=Date.now()+Number(j.expires_in)*1000;
-        if (rememberMe) saveSession(refreshToken, sessionUntil);
+        if (rememberMe) { sessionUntil = Date.now() + SESSION_TTL_MS; saveSession(refreshToken, sessionUntil); }
         return token;
       } catch (e) {
         if (g===generation && (e.status===400 || e.status===401 || e.status===403)) {
