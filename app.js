@@ -2,10 +2,15 @@
 const $ = id => document.getElementById(id);
 const cfg = window.PC_CONFIG;
 const STORE_KEY = 'pc_power_session_v1';
+const HISTORY_KEY = 'pc_power_history_v1';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const CONFIRM_MS = 4000;
+const MAX_HISTORY = 8;
+
 let token = '', refreshToken = '', expires = 0, refreshJob = null, generation = 0;
 let rememberMe = false, sessionUntil = 0;
 let status = null, command = null, busy = false, syncing = false, lastSync = 0, revision = 0, netErr = false;
+let confirmUntil = 0, historyItems = [], historySig = '';
 
 function msg(s) { $('message').textContent = s; }
 function saveSession(rt, until) {
@@ -24,15 +29,110 @@ function loadSession() {
     return s;
   } catch { return null; }
 }
+function loadHistory() {
+  try {
+    const raw = localStorage.getItem(HISTORY_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.slice(0, MAX_HISTORY) : [];
+  } catch { return []; }
+}
+function saveHistory(items) {
+  historyItems = items.slice(0, MAX_HISTORY);
+  try {
+    if (!historyItems.length) localStorage.removeItem(HISTORY_KEY);
+    else localStorage.setItem(HISTORY_KEY, JSON.stringify(historyItems));
+  } catch {}
+}
+function recordHistory(cmd) {
+  if (!cmd || !cmd.id || !cmd.action) return;
+  const entry = {
+    id: String(cmd.id),
+    action: cmd.action === 'force' ? 'force' : 'press',
+    state: String(cmd.state || ''),
+    at: typeof cmd.issuedAt === 'number' ? cmd.issuedAt : Date.now()
+  };
+  const next = historyItems.filter(x => x.id !== entry.id);
+  next.unshift(entry);
+  next.sort((a, b) => (b.at || 0) - (a.at || 0));
+  saveHistory(next);
+}
+function fmtAgo(ms) {
+  const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (s < 2) return 'vừa xong';
+  if (s < 60) return s + ' giây trước';
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + ' phút trước';
+  const h = Math.floor(m / 60);
+  if (h < 24) return h + ' giờ trước';
+  return Math.floor(h / 24) + ' ngày trước';
+}
+function fmtUptime(sec) {
+  if (typeof sec !== 'number' || !isFinite(sec) || sec < 0) return '—';
+  const s = Math.floor(sec);
+  if (s < 60) return s + ' giây';
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + ' phút';
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  if (h < 24) return rm ? `${h}g ${rm}p` : `${h} giờ`;
+  const d = Math.floor(h / 24);
+  const rh = h % 24;
+  return rh ? `${d} ngày ${rh}g` : `${d} ngày`;
+}
+function fmtRssi(rssi) {
+  if (typeof rssi !== 'number' || !isFinite(rssi)) return '—';
+  const q = rssi >= -60 ? 'Tốt' : (rssi >= -75 ? 'Ổn' : 'Yếu');
+  return `${rssi} dBm · ${q}`;
+}
+function fmtClock(ms) {
+  if (typeof ms !== 'number' || !isFinite(ms)) return '';
+  const d = new Date(ms);
+  const pad = n => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+function stateLabel(state, active) {
+  return ({
+    pending: active ? 'Đang chờ ESP32 nhận lệnh' : 'Hết hạn (không tự gửi lại)',
+    claimed: active ? 'ESP32 đang xử lý' : 'Không rõ kết quả',
+    done: 'Đã phát xung',
+    skipped: 'Bị bỏ qua'
+  })[state] || 'Chưa rõ';
+}
+function renderHistory() {
+  const box = $('historyBox'), list = $('historyList');
+  if (!box || !list) return;
+  const sig = JSON.stringify(historyItems);
+  if (sig === historySig) return;
+  historySig = sig;
+  box.hidden = !historyItems.length;
+  if (!historyItems.length) { list.textContent = ''; return; }
+  if (typeof document.createElement !== 'function') return;
+  list.textContent = '';
+  for (const item of historyItems) {
+    const li = document.createElement('li');
+    const left = document.createElement('span');
+    const act = item.action === 'force' ? '5s' : '0,3s';
+    const active = (item.state === 'pending' || item.state === 'claimed') && Date.now() - item.at <= 35000;
+    left.textContent = `${act} · ${stateLabel(item.state, active)}`;
+    const right = document.createElement('span');
+    right.className = 'h-time';
+    right.textContent = fmtClock(item.at);
+    li.appendChild(left);
+    li.appendChild(right);
+    list.appendChild(li);
+  }
+}
 function clearSession(notice = '') {
   generation++;
   token = refreshToken = '';
-  expires = sessionUntil = lastSync = 0;
+  expires = sessionUntil = lastSync = confirmUntil = 0;
   rememberMe = false;
   refreshJob = null;
   status = command = null;
   busy = syncing = netErr = false;
   saveSession('');
+  saveHistory([]);
   $('restoring').hidden = true;
   $('login').hidden = false;
   $('dashboard').hidden = true;
@@ -97,11 +197,34 @@ async function db(node,body) {
 function online(){return !!(status && Date.now()-lastSync<15000 && Date.now()-status.seenAt<75000 && status.seenAt-Date.now()<5000);}
 function locked(){return !!(command && ['pending','claimed'].includes(command.state) && Date.now()-command.issuedAt<=35000);}
 function render(){
-  const on=online(), active=locked();
-  $('connection').textContent=on?'● Đang kết nối':'● Ngoại tuyến / chưa xác định'; $('connection').className=on?'online':'offline';
-  $('rssi').textContent=on?status.rssi+' dBm':'—'; $('version').textContent=on?status.version:'—';
-  $('press').disabled=$('force').disabled=!on||active||busy||!token;
-  $('command').textContent=command?((({pending:active?'Đang chờ ESP32 nhận lệnh':'Lệnh hết hạn; không tự gửi lại',claimed:active?'ESP32 đã nhận, chưa xác nhận kết quả':'Không rõ kết quả; kiểm tra PC trước khi thử lại',done:'Đã phát xung nút nguồn',skipped:'Lệnh bị bỏ qua'}[command.state])||'Trạng thái chưa rõ')+' · '+(command.action==='force'?'5 giây':'0,3 giây')):'Chưa có lệnh.';
+  const on=online(), active=locked(), canAct=on&&!active&&!busy&&!!token;
+  if (!canAct) confirmUntil = 0;
+  const armed = canAct && Date.now() < confirmUntil;
+  const remSec = armed ? Math.max(1, Math.ceil((confirmUntil - Date.now()) / 1000)) : 0;
+
+  $('connection').textContent=on?'● Đang kết nối':'● Ngoại tuyến / chưa xác định';
+  $('connection').className=on?'online':'offline';
+  $('seen').textContent=status&&typeof status.seenAt==='number'
+    ?(on?`Cập nhật ${fmtAgo(status.seenAt)}`:`Lần kết nối cuối: ${fmtAgo(status.seenAt)}`)
+    :'Chưa có nhịp tim từ thiết bị.';
+  $('rssi').textContent=on?fmtRssi(status.rssi):'—';
+  $('uptime').textContent=on?fmtUptime(status.uptime):'—';
+  $('version').textContent=on?(status.version||'—'):'—';
+
+  const pressBtn = $('press');
+  pressBtn.disabled = !canAct;
+  pressBtn.className = armed ? 'primary arming' : 'primary';
+  pressBtn.textContent = armed ? `Bấm lại để xác nhận · ${remSec}s` : 'Nhấn nút nguồn · 0,3 giây';
+  $('force').disabled = !canAct;
+
+  if (command) {
+    const tStr = typeof command.issuedAt === 'number' ? ' · ' + fmtClock(command.issuedAt) : '';
+    const actStr = command.action === 'force' ? '5 giây' : '0,3 giây';
+    $('command').textContent = `${stateLabel(command.state, active)} · ${actStr}${tStr}`;
+  } else {
+    $('command').textContent = 'Chưa có lệnh.';
+  }
+  renderHistory();
 }
 async function sync(){
   if(!(token||refreshToken)||syncing||busy||document.hidden)return;
@@ -109,7 +232,10 @@ async function sync(){
   try{
     const data=await db('');
     if(g!==generation||rev!==revision)return;
-    status=data?.status||null;command=data?.command||null;lastSync=Date.now();
+    status=data?.status||null;
+    command=data?.command||null;
+    lastSync=Date.now();
+    if(command) recordHistory(command);
     if(netErr){netErr=false;msg('');}
   }
   catch(e){
@@ -122,13 +248,24 @@ async function sync(){
 }
 async function send(action){
   if(!online()||locked()||busy||!token)return;
+  confirmUntil=0;
   if(action==='force'&&!confirm('Giữ nút nguồn 5 giây có thể làm mất dữ liệu chưa lưu. Tiếp tục?'))return;
   const g=generation;revision++;busy=true;render();msg('');
-  try{ const sent=await db('command',{id:crypto.randomUUID(),action,session:status.session,issuedAt:{'.sv':'timestamp'},state:'pending'}); if(g===generation)command=sent; }
+  try{
+    const sent=await db('command',{id:crypto.randomUUID(),action,session:status.session,issuedAt:{'.sv':'timestamp'},state:'pending'});
+    if(g===generation){command=sent;recordHistory(sent);}
+  }
   catch(e){if(g===generation){msg('Không xác nhận được việc gửi lệnh. Không gửi lại tự động; kiểm tra trạng thái trước.');lastSync=0;}}
   finally{if(g===generation){busy=false;render();await sync();}}
 }
+function onPressClick(){
+  if(!online()||locked()||busy||!token)return;
+  if(Date.now()<confirmUntil){send('press');return;}
+  confirmUntil=Date.now()+CONFIRM_MS;
+  render();
+}
 async function restoreSession(){
+  historyItems = loadHistory();
   const saved=loadSession();
   if(!saved||!configured()){render();return;}
   const g=generation;
@@ -170,9 +307,12 @@ $('loginForm').addEventListener('submit',async e=>{
   finally{$('password').value='';b.disabled=false;}
 });
 $('logout').onclick=()=>clearSession('');
-$('press').onclick=()=>send('press');$('force').onclick=()=>send('force');
-setInterval(()=>{render();sync();},5000);
-document.addEventListener('visibilitychange',()=>{if(!document.hidden)sync();});
+$('press').onclick=onPressClick;
+$('force').onclick=()=>{confirmUntil=0;send('force');};
+$('clearHistory').onclick=()=>{saveHistory([]);render();};
+setInterval(render,1000);
+setInterval(sync,5000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){render();sync();}});
 if(typeof window.addEventListener==='function'){
   window.addEventListener('online',()=>sync());
   window.addEventListener('storage',e=>{if(e.key===STORE_KEY&&!e.newValue&&rememberMe)clearSession('');});
