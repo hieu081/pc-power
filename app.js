@@ -40,7 +40,6 @@ function locked(){return !!(command && ['pending','claimed'].includes(command.st
 function render(){
   const on=online(), active=locked();
   $('connection').textContent=on?'● Đang kết nối':'● Ngoại tuyến / chưa xác định'; $('connection').className=on?'online':'offline';
-  $('pcState').textContent='PC: '+(!on?'Chưa xác định':({on:'Đang bật',off:'Đang tắt',unknown:'Chưa xác định'}[status.pcState]||'Chưa xác định'));
   $('rssi').textContent=on?status.rssi+' dBm':'—'; $('version').textContent=on?status.version:'—';
   $('press').disabled=$('force').disabled=!on||active||busy||!token;
   $('command').textContent=command?((({pending:active?'Đang chờ ESP32 nhận lệnh':'Lệnh hết hạn; không tự gửi lại',claimed:active?'ESP32 đã nhận, chưa xác nhận kết quả':'Không rõ kết quả; kiểm tra PC trước khi thử lại',done:'Đã phát xung nút nguồn',skipped:'Lệnh bị bỏ qua'}[command.state])||'Trạng thái chưa rõ')+' · '+(command.action==='force'?'5 giây':'0,3 giây')):'Chưa có lệnh.';
