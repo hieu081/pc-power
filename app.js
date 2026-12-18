@@ -6,6 +6,10 @@ const HISTORY_KEY = 'pc_power_history_v1';
 const SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 const CONFIRM_MS = 4000;
 const MAX_HISTORY = 8;
+const TEMP_WARN_C = 65;
+const TEMP_CLEAR_C = 60;
+let tempWarning = false;
+let lastActivityWrite = 0;
 
 let token = '', refreshToken = '', expires = 0, refreshJob = null, generation = 0;
 let rememberMe = false, sessionUntil = 0;
@@ -85,6 +89,10 @@ function fmtRssi(rssi) {
   const q = rssi >= -60 ? 'Tốt' : (rssi >= -75 ? 'Ổn' : 'Yếu');
   return `${rssi} dBm · ${q}`;
 }
+function fmtChipTemp(value) {
+  if (!Number.isFinite(value) || value < -40 || value > 125) return '—';
+  return value.toFixed(1).replace('.', ',') + ' °C';
+}
 function fmtClock(ms) {
   if (typeof ms !== 'number' || !isFinite(ms)) return '';
   const d = new Date(ms);
@@ -102,19 +110,20 @@ function stateLabel(state, active) {
 function renderHistory() {
   const box = $('historyBox'), list = $('historyList');
   if (!box || !list) return;
-  const sig = JSON.stringify(historyItems);
+  const now = Date.now();
+  const labels = historyItems.map(item => stateLabel(item.state, now - item.at <= 35000));
+  const sig = JSON.stringify([historyItems, labels]);
   if (sig === historySig) return;
   historySig = sig;
   box.hidden = !historyItems.length;
   if (!historyItems.length) { list.textContent = ''; return; }
   if (typeof document.createElement !== 'function') return;
   list.textContent = '';
-  for (const item of historyItems) {
+  for (const [index, item] of historyItems.entries()) {
     const li = document.createElement('li');
     const left = document.createElement('span');
     const act = item.action === 'force' ? '5s' : '0,3s';
-    const active = (item.state === 'pending' || item.state === 'claimed') && Date.now() - item.at <= 35000;
-    left.textContent = `${act} · ${stateLabel(item.state, active)}`;
+    left.textContent = `${act} · ${labels[index]}`;
     const right = document.createElement('span');
     right.className = 'h-time';
     right.textContent = fmtClock(item.at);
@@ -124,6 +133,7 @@ function renderHistory() {
   }
 }
 function clearSession(notice = '') {
+  lastActivityWrite = 0;
   generation++;
   token = refreshToken = '';
   expires = sessionUntil = lastSync = confirmUntil = 0;
@@ -208,6 +218,17 @@ function render(){
     ?(on?`Cập nhật ${fmtAgo(status.seenAt)}`:`Lần kết nối cuối: ${fmtAgo(status.seenAt)}`)
     :'Chưa có nhịp tim từ thiết bị.';
   $('rssi').textContent=on?fmtRssi(status.rssi):'—';
+  const chipTemp = $('chipTemp');
+  const tempAlert = $('tempAlert');
+  const temperature = on ? status.chipTempC : null;
+  const reading = fmtChipTemp(temperature);
+  if (reading === '—' || temperature <= TEMP_CLEAR_C) tempWarning = false;
+  else if (temperature >= TEMP_WARN_C) tempWarning = true;
+  if (chipTemp) {
+    chipTemp.textContent = reading;
+    chipTemp.className = tempWarning ? 'hot' : '';
+  }
+  if (tempAlert) tempAlert.hidden = !tempWarning;
   $('uptime').textContent=on?fmtUptime(status.uptime):'—';
   $('version').textContent=on?(status.version||'—'):'—';
 
@@ -226,15 +247,25 @@ function render(){
   }
   renderHistory();
 }
+function signalActivity() {
+  if (document.hidden || !online() || Date.now() - lastActivityWrite < 20000) return;
+  lastActivityWrite = Date.now();
+  // Older rules can reject this optional signal. Keep command handling independent.
+  db('activityAt', {'.sv':'timestamp'}).catch(() => {
+    console.warn('Kiểm tra mạng và Firebase Rules cho activityAt.');
+  });
+}
 async function sync(){
   if(!(token||refreshToken)||syncing||busy||document.hidden)return;
   syncing=true; const g=generation, rev=revision;
   try{
     const data=await db('');
     if(g!==generation||rev!==revision)return;
+    if (status?.session !== data?.status?.session) tempWarning = false;
     status=data?.status||null;
     command=data?.command||null;
     lastSync=Date.now();
+    signalActivity();
     if(command) recordHistory(command);
     if(netErr){netErr=false;msg('');}
   }
@@ -311,7 +342,10 @@ $('press').onclick=onPressClick;
 $('force').onclick=()=>{confirmUntil=0;send('force');};
 $('clearHistory').onclick=()=>{saveHistory([]);render();};
 setInterval(render,1000);
-setInterval(sync,5000);
+setInterval(sync, 5000);
+setInterval(() => {
+  if (locked() && !netErr && Date.now() - lastSync >= 900) sync();
+}, 1000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){render();sync();}});
 if(typeof window.addEventListener==='function'){
   window.addEventListener('online',()=>sync());
